@@ -65,3 +65,6 @@ repositories:
 
   - github_owner: whzhni1
     github_repo: luci-app-harbor-file-pro
+
+  - github_owner: whzhni1
+    github_repo: harbor-core
