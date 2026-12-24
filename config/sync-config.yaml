@@ -55,11 +55,13 @@ repositories:
     
   - github_owner: vnt-dev
     github_repo: vnt
+    filter_include: "vnt*-linux-*"
     platforms: gitlab r2
     prerelease: true
     
   - github_owner: vnt-dev
     github_repo: vnts
+    filter_include: "vnts*-linux-*"
     platforms: gitlab r2
     prerelease: true
 

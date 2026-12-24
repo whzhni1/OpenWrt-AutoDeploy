@@ -27,6 +27,12 @@ log() {
 load_config() {
     [ ! -f "$CONFIG_FILE" ] && { log "✗ 配置文件不存在"; return 1; }
     . "$CONFIG_FILE"
+    local u
+    u=$(uci -q get auto_setup.main.script_urls 2>/dev/null); [ -n "$u" ] && SCRIPT_URLS="$u"
+    u=$(uci -q get auto_setup.main.install_priority 2>/dev/null); [ -n "$u" ] && INSTALL_PRIORITY="$u"
+    u=$(uci -q get auto_setup.main.authors 2>/dev/null); [ -n "$u" ] && AUTHORS="$u"
+    u=$(uci -q get auto_setup.main.push_token 2>/dev/null); [ -n "$u" ] && PUSH_TOKEN="$u"
+    u=$(uci -q get auto_setup.main.exclude_packages 2>/dev/null); [ -n "$u" ] && EXCLUDE_PACKAGES="$u"
 
     [ -z "$SYS_ARCH" ] || [ -z "$PKG_INSTALL" ] || [ -z "$PKG_UPDATE" ] || \
     [ -z "$PKG_LIST_INSTALLED" ] || [ -z "$SCRIPT_URLS" ] && { log "✗ 缺少必需配置"; return 1; }
@@ -59,6 +65,12 @@ format_size() {
 
 # 版本比较
 version_greater() {
+    if [ "$PKG_TYPE" = apk ]; then
+        local a=$(normalize_version "$1") b=$(normalize_version "$2")
+        apk version -c "$a" "$b" >/dev/null 2>&1 || return 2
+        [ "$(apk version -t "$a" "$b")" = '>' ]
+        return $?
+    fi
     local v1=$(normalize_version "$1") v2=$(normalize_version "$2")
     [ "$v1" = "$v2" ] && return 1
     [ "$(printf '%s\n%s\n' "$v1" "$v2" | sort -V | tail -1)" = "$v1" ]
@@ -185,14 +197,14 @@ process_package() {
             log "  最新版本: $ver"
             
             if [ "$check_ver" = "1" ]; then
-                version_greater "$ver" "$cur_ver" || { log "  ○ 已是最新 ($cur_ver)"; return 2; }
+                version_greater "$ver" "$cur_ver" || { log "  ○ 未确认有更高版本 ($cur_ver)"; return 2; }
                 log "  发现更新: $cur_ver → $ver"
             fi
             
             echo "$json" | grep -q '"assets"' || { log "  ⚠ 无资源文件"; continue; }
 
             ASSETS_JSON_CACHE="$json"
-            find_and_install "$app" && { log "√ $pkg 安装成功"; return 0; }
+            find_and_install "$app" && { log "√ $pkg 安装成功"; restart_app "$pkg"; return 0; }
             log "  ✗ 无匹配文件"
         done
     done
@@ -252,11 +264,34 @@ is_excluded() {
     return 1
 }
 
+# apk-tools 3.x: 分离本机数据库与仓库，不按连字符切包名
+apk_rows() {
+    local records
+    records=$(apk query "--$1" --fields name,version "$2") || return 1
+    printf '%s\n' "$records" | awk '$1=="Name:" {p=$2} $1=="Version:" && p {print p, $2; p=""}'
+}
+
 get_version() {
     local pkg="$1" src="${2:-installed}"
-    [ "$src" = "installed" ] && \
-        $PKG_LIST_INSTALLED 2>/dev/null | awk -v p="$pkg" '$1==p {print $3; exit}' || \
-        $PKG_LIST "$pkg" 2>/dev/null | awk -v p="$pkg" '$1==p {print $3; exit}'
+    if [ "$PKG_TYPE" = apk ]; then
+        if [ "$src" = available ] && [ -n "$repo_rows" ]; then
+            printf '%s\n' "$repo_rows"
+        else
+            apk_rows "$src" "$pkg"
+        fi | awk -v p="$pkg" '$1==p {print $2; exit}'
+    elif [ "$src" = installed ]; then
+        $PKG_LIST_INSTALLED | awk -v p="$pkg" '$1==p {print $3; exit}'
+    else
+        $PKG_LIST "$pkg" | awk -v p="$pkg" '$1==p {print $3; exit}'
+    fi
+}
+
+upgrade_one() {
+    if [ "$PKG_TYPE" = apk ]; then
+        apk upgrade "$1"
+    else
+        opkg upgrade "$1"
+    fi
 }
 
 install_lang() {
@@ -267,29 +302,40 @@ install_lang() {
         *) return ;;
     esac
     
-    $PKG_LIST "$lang" 2>/dev/null | grep -q "^$lang " || return
+    [ -z "$(get_version "$lang" installed)" ] || return
+    [ -n "$(get_version "$lang" available)" ] || return
     $PKG_INSTALL "$lang" >>"$LOG_FILE" 2>&1 && log "√ $lang 安装成功"
+}
+
+restart_app() {
+    local svc="${1#luci-app-}"
+    case "$svc" in wechatpush|lucky) ;; *) return ;; esac
+    [ -x "/etc/init.d/$svc" ] && /etc/init.d/$svc enable && /etc/init.d/$svc restart && log "√ $svc 已重启"
 }
 
 # 分类包
 classify_packages() {
-    $PKG_UPDATE >>"$LOG_FILE" 2>&1 && log "√ 软件源已更新" || log "⚠ 软件源更新失败"
-    log "🔍 正在识别包来源…"
-    local all=$($PKG_LIST_INSTALLED 2>/dev/null | awk '{print $1}' | grep -v "^luci-i18n-")
-    
+    $PKG_UPDATE >>"$LOG_FILE" 2>&1 || { log "软件源更新失败，停止本次更新"; return 1; }
+    local all pkg rows
+    if [ "$PKG_TYPE" = apk ]; then
+        rows=$(apk_rows installed '*') || return 1
+        repo_rows=$(apk_rows available '*') || return 1
+        [ -n "$rows" ] && [ -n "$repo_rows" ] || { log "apk 查询为空，请检查 apk-tools 3.x 和软件源"; return 1; }
+        all=$(printf '%s\n' "$rows" | awk '{print $1}')
+    else
+        all=$($PKG_LIST_INSTALLED | awk '{print $1}')
+    fi
     for pkg in $all; do
         is_excluded "$pkg" && { excluded=$((excluded+1)); continue; }
-        
-        case " $THIRD_PARTY_INSTALLED " in *" $pkg "*) NON_OFFICIAL_PACKAGES="$NON_OFFICIAL_PACKAGES $pkg"; continue ;; esac
-        
-        $PKG_INFO "$pkg" 2>/dev/null | grep -q "^Description:" && \
-            OFFICIAL_PACKAGES="$OFFICIAL_PACKAGES $pkg" || \
-            NON_OFFICIAL_PACKAGES="$NON_OFFICIAL_PACKAGES $pkg"
+        case " $THIRD_PARTY_INSTALLED " in
+            *" $pkg "*) NON_OFFICIAL_PACKAGES="$NON_OFFICIAL_PACKAGES $pkg" ;;
+            *) if [ -n "$(get_version "$pkg" available)" ]; then
+                   OFFICIAL_PACKAGES="$OFFICIAL_PACKAGES $pkg"
+               else
+                   log "跳过来源未知的包: $pkg"
+               fi ;;
+        esac
     done
-    [ -z "$OFFICIAL_PACKAGES" ] && {
-        log "⚠ 软件源异常，回退到已知第三方列表"
-        NON_OFFICIAL_PACKAGES="$THIRD_PARTY_INSTALLED"
-    }
     log "包分类: 官方 $(echo $OFFICIAL_PACKAGES|wc -w), 第三方 $(echo $NON_OFFICIAL_PACKAGES|wc -w), 排除 $excluded"
 }
 
@@ -301,13 +347,19 @@ update_official() {
         local cur=$(get_version "$pkg" installed)
         local new=$(get_version "$pkg" available)
         
-        [ "$cur" != "$new" ] && [ -n "$new" ] && {
+        [ -n "$cur" ] && [ -n "$new" ] || { log "无法确认版本: $pkg"; continue; }
+        if [ "$PKG_TYPE" = apk ]; then
+            apk version -t "$new" "$cur" | grep -qx '>'
+        else
+            opkg compare-versions "$new" '>' "$cur"
+        fi && {
             log "↻ $pkg: $cur → $new"
-            $PKG_INSTALL "$pkg" >>"$LOG_FILE" 2>&1 && {
+            upgrade_one "$pkg" >>"$LOG_FILE" 2>&1 && [ "$(get_version "$pkg" installed)" = "$new" ] && {
                 log "√ 升级成功"
                 OFFICIAL_DETAIL="${OFFICIAL_DETAIL}\n√ $pkg: $cur → $new"
                 OFFICIAL_UPDATED=$((OFFICIAL_UPDATED+1))
                 install_lang "$pkg"
+                restart_app "$pkg"
             } || {
                 log "✗ 升级失败"
                 OFFICIAL_DETAIL="${OFFICIAL_DETAIL}\n✗ $pkg: $cur → $new"
@@ -332,6 +384,7 @@ update_thirdparty() {
     
     for pkg in $NON_OFFICIAL_PACKAGES; do
         local cur=$(get_version "$pkg" installed)
+        [ -n "$cur" ] || { log "跳过未知版本: $pkg"; continue; }
         log "🔍 $pkg (当前: $cur)"
         
         process_package "$pkg" 1 "$cur"

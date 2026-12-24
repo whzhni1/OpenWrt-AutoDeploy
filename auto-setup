@@ -3,7 +3,7 @@
 START=99
 STOP=01
 
-DEFAULT_PACKAGES="luci-app-wechatpush luci-app-filemanager luci-i18n-package-manager-zh-cn luci-i18n-firewall-zh-cn vsftpd openssh-sftp-server luci-app-ttyd lucky tailscale luci-theme-aurora openlist2 luci-app-openclash luci-app-passwall2"
+DEFAULT_PACKAGES="luci-i18n-base-zh-cn luci-i18n-package-manager-zh-cn luci-i18n-firewall-zh-cn luci-app-wechatpush luci-i18n-wechatpush-zh-cn openssh-sftp-server luci-app-openclash luci-app-lucky luci-app-vnt2 luci-app-harbor-file-pro"
 UPDATE_PATH="/usr/bin/auto-update.sh"
 LOG_FILE="/tmp/auto-setup-$$.log"
 
@@ -19,17 +19,32 @@ log() {
     logger -t "auto-setup" "$1" 2>/dev/null || true
 }
 
-# 读取引导配置
-read_fetch_config() {
-    local script="/etc/init.d/auto-setup-fetch"
-    [ ! -f "$script" ] && { log "⚠ 引导脚本不存在"; return 1; }
-    
-    eval "$(grep -E '^(CRON_TIME|INSTALL_PRIORITY|PACKAGES|AUTHORS|PUSH_TOKEN|EXCLUDE_PACKAGES)=' "$script" 2>/dev/null | sed 's/#.*//')"
-    
-    SCRIPT_URLS=$(. "$script" >/dev/null 2>&1; echo "$SCRIPT_URLS")
+net_ok() {
+    local host
+    [ -n "$SCRIPT_URLS" ] || return 0
+    for url in $SCRIPT_URLS; do
+        host=$(echo "${url%%≈*}" | cut -d/ -f3)
+        ping -c 1 -W 3 "$host" >/dev/null 2>&1 && return 0
+        nslookup "$host" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
 
+# 读取引导配置
+read_config() {
+    PACKAGES=$(uci -q get auto_setup.main.packages 2>/dev/null)
+    INSTALL_PRIORITY=$(uci -q get auto_setup.main.install_priority 2>/dev/null)
+    CRON_TIME=$(uci -q get auto_setup.main.cron_time 2>/dev/null)
+    AUTHORS=$(uci -q get auto_setup.main.authors 2>/dev/null)
+    PUSH_TOKEN=$(uci -q get auto_setup.main.push_token 2>/dev/null)
+    EXCLUDE_PACKAGES=$(uci -q get auto_setup.main.exclude_packages 2>/dev/null)
+    SCRIPT_URLS=$(uci -q get auto_setup.main.script_urls 2>/dev/null)
+    if [ -z "$SCRIPT_URLS" ]; then
+        local script="/etc/init.d/auto-setup-fetch"
+        [ -f "$script" ] && eval "$(grep -E '^(CRON_TIME|INSTALL_PRIORITY|PACKAGES|AUTHORS|PUSH_TOKEN|EXCLUDE_PACKAGES)=' "$script" 2>/dev/null | sed 's/#.*//')"
+        [ -f "$script" ] && SCRIPT_URLS=$(. "$script" >/dev/null 2>&1; echo "$SCRIPT_URLS")
+    fi
     [ -z "$PACKAGES" ] && PACKAGES="$DEFAULT_PACKAGES"
-    
     log "🔍 识别配置: ${CRON_TIME:+定时:$CRON_TIME }${AUTHORS:+作者:$AUTHORS }${PUSH_TOKEN:+推送:开 }${EXCLUDE_PACKAGES:+排除:有 }URLs:$(echo $SCRIPT_URLS|wc -w)个"
 }
 
@@ -157,9 +172,9 @@ EOF
 is_installed() {
     local pkg="$1"
     if [ "$PKG_TYPE" = "apk" ]; then
-        apk info "$pkg" >/dev/null 2>&1
+        apk info -e "$pkg" >/dev/null 2>&1
     else
-        $PKG_LIST_INSTALLED 2>/dev/null | grep -q "^$pkg "
+        $PKG_LIST_INSTALLED 2>/dev/null | awk -v p="$pkg" '$1==p {found=1} END {exit !found}' 
     fi
 }
 
@@ -167,9 +182,9 @@ is_installed() {
 pkg_exists() {
     local pkg="$1"
     if [ "$PKG_TYPE" = "apk" ]; then
-        apk search "^$pkg$" 2>/dev/null | grep -q "^${pkg}-[0-9]"
+        apk query --available --fields name "$pkg" 2>/dev/null | awk -v p="$pkg" '$1=="Name:" && $2==p {found=1} END {exit !found}' 
     else
-        $PKG_LIST "$pkg" 2>/dev/null | grep -q "^$pkg"
+        $PKG_LIST "$pkg" 2>/dev/null | awk -v p="$pkg" '$1==p {found=1} END {exit !found}' 
     fi
 }
 
@@ -189,6 +204,12 @@ install_lang() {
     $PKG_INSTALL "$lang" >>"$LOG_FILE" 2>&1 && log "√ $lang 安装成功"
 }
 
+restart_app() {
+    local svc="${1#luci-app-}"
+    case "$svc" in wechatpush|lucky) ;; *) return ;; esac
+    [ -x "/etc/init.d/$svc" ] && /etc/init.d/$svc enable && /etc/init.d/$svc restart && log "√ $svc 已重启"
+}
+
 # 安装单个包
 install_pkg() {
     local pkg="$1"
@@ -200,6 +221,7 @@ install_pkg() {
         log "√ $pkg 安装成功"
         INSTALLED_PACKAGES="$INSTALLED_PACKAGES $pkg"
         install_lang "$pkg"
+        restart_app "$pkg"
         return 0
     } || {
         log "  ✗ $pkg 安装失败"
@@ -345,6 +367,8 @@ setup_crontab() {
     log "配置自动更新: $CRON_TIME"
     (crontab -l 2>/dev/null | grep -v "$UPDATE_PATH"; echo "$CRON_TIME $UPDATE_PATH") | crontab - && \
         log "√ 定时任务已添加" || log "✗ 定时任务添加失败"
+    grep -qx "$UPDATE_PATH" /etc/sysupgrade.conf 2>/dev/null || echo "$UPDATE_PATH" >> /etc/sysupgrade.conf
+    grep -qx "/etc/auto-setup.conf" /etc/sysupgrade.conf 2>/dev/null || echo "/etc/auto-setup.conf" >> /etc/sysupgrade.conf
 }
 
 # 删除安装脚本
@@ -360,6 +384,7 @@ remove_self() {
         log "未设置自动更新，清理所有相关文件"
         rm -f "$UPDATE_PATH" && log "  删除: $UPDATE_PATH"
         rm -f "/etc/auto-setup.conf" && log "  删除: 配置文件"
+        rm -f "/etc/config/auto_setup" && log "  删除: UCI配置"
     fi
     sleep 2
     
@@ -381,11 +406,15 @@ remove_self() {
 run_setup() {
     log "开始自动配置 (PID: $$)"
     log "日志: $LOG_FILE"
-    read_fetch_config
+    read_config
     detect_package_manager || return 1
     init_arch
     save_all_config || return 1
-    log "开始更新软件源…"
+    log "等待网络..."
+    while ! net_ok; do
+        sleep 60
+    done
+    log "√ 网络已通，开始更新软件源…"
     $PKG_UPDATE >>"$LOG_FILE" 2>&1 && log "√ 软件源已更新" || log "⚠ 软件源更新失败"
     
     run_install
@@ -396,13 +425,19 @@ run_setup() {
         remove_self
     else
         log "⚠ 安装失败: $FAILED_PACKAGES"
-        log "保留脚本等待重试"
+        log "保留脚本，5分钟后重试"
     fi  
     log "配置完成，日志: $LOG_FILE"
+    [ -z "$FAILED_PACKAGES" ]
 }
 
 start() {
-    (run_setup) &
+    (
+        while ! run_setup; do
+            log "等待 5 分钟后重试"
+            sleep 300
+        done
+    ) &
 }
 
 stop() {

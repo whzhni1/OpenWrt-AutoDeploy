@@ -1,39 +1,78 @@
+PACKAGES="luci-app-harbor-file-pro luci-app-vnt2 luci-app-lucky"
+INSTALL_PRIORITY="1"
+CRON_TIME=""
+AUTHORS=""
+PUSH_TOKEN=""
+EXCLUDE_PACKAGES=""
+SCRIPT_URLS="https://gitlab.com/whzhni/OpenWrt-AutoDeploy/-/raw/main/auto-setup
+https://raw.gitcode.com/whzhni/OpenWrt-AutoDeploy/raw/main/auto-setup
+https://gitee.com/whzhni/OpenWrt-AutoDeploy/raw/main/auto-setup"
+
+touch /etc/config/auto_setup
+uci set auto_setup.main=settings
+uci set auto_setup.main.packages="$PACKAGES"
+uci set auto_setup.main.install_priority="$INSTALL_PRIORITY"
+uci set auto_setup.main.cron_time="$CRON_TIME"
+uci set auto_setup.main.authors="$AUTHORS"
+uci set auto_setup.main.push_token="$PUSH_TOKEN"
+uci set auto_setup.main.exclude_packages="$EXCLUDE_PACKAGES"
+uci delete auto_setup.main.script_urls 2>/dev/null || true
+for url in $SCRIPT_URLS; do
+    uci add_list auto_setup.main.script_urls="$url"
+done
+uci commit auto_setup
+
 cat > /etc/init.d/auto-setup-fetch <<'EOF'
 #!/bin/sh /etc/rc.common
 START=99
 
 SETUP="/etc/init.d/auto-setup"
 LOG="/tmp/auto-setup-fetch.log"
-
-PACKAGES="luci-app-harbor-file-pro luci-app-vnt2 luci-app-lucky"  # 安装luci-app-harbor-file-pro luci-app-vnt2 luci-app-lucky
-INSTALL_PRIORITY="1"            # 安装策略 (第三方优先)
-
-SCRIPT_URLS="https://gitlab.com/whzhni/OpenWrt-AutoDeploy/-/raw/main/auto-setup
-https://raw.gitcode.com/whzhni/OpenWrt-AutoDeploy/raw/main/auto-setup≈abc  # gitcode配置访问令牌abc
-https://gitee.com/whzhni/OpenWrt-AutoDeploy/raw/main/auto-setup"
+SCRIPT_URLS=$(uci -q get auto_setup.main.script_urls 2>/dev/null)
 
 log() { echo "[$(date '+%F %T')] $1"; }
+net_ok() {
+    local host
+    [ -n "$SCRIPT_URLS" ] || return 0
+    for url in $SCRIPT_URLS; do
+        host=$(echo "${url%%≈*}" | cut -d/ -f3)
+        ping -c 1 -W 3 "$host" >/dev/null 2>&1 && return 0
+        nslookup "$host" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
 start() {
     (
       exec >>$LOG 2>&1
+      log "等待网络..."
+      while ! net_ok; do
+          sleep 60
+      done
       log "启动下载任务"
-      sleep 120
       while true; do
           for i in 1 2 3; do
               log "第 $i 次尝试..."
               type curl >/dev/null 2>&1 || { log "安装 curl..."
-                command -v opkg >/dev/null && { opkg update && opkg install curl; } || { apk update && apk add curl; }
+                if command -v opkg >/dev/null; then
+                    opkg update && opkg install curl
+                elif command -v apk >/dev/null; then
+                    apk update && apk add curl
+                fi
               }
               for url in $SCRIPT_URLS; do
-                  curl -fsSL --max-time 5 "$url" -o $SETUP && {
+                  tmp=$(mktemp "$SETUP.XXXXXX") || exit 1
+                  curl -fsSL --max-time 15 "${url%%≈*}" -o "$tmp" &&
+                  grep -q '^#!/bin/sh /etc/rc.common' "$tmp" &&
+                  sh -n "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$SETUP" && {
                       log "✓ 下载成功: $(echo "$url" | cut -d'/' -f1-3)"
                       chmod +x $SETUP && $SETUP enable && $SETUP start && log "✓ 已启动" && exit 0
                   }
+                  rm -f "$tmp"
               done
               sleep 10
           done
-          log "✗ 失败，30分钟后重试"
-          sleep 1800
+          log "✗ 失败，5分钟后重试"
+          sleep 300
       done
     ) &
 }
